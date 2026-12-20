@@ -1,22 +1,13 @@
 name: RADAR MULTI X SUPREME
 
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "*/5 * * * *"
-
-permissions:
-  contents: write
-
-concurrency:
-  group: radar-multi-x
-  cancel-in-progress: false
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,10 +21,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: radar_state.sqlite3
-          key: radar-state-${{ github.ref_name }}-${{ github.run_number }}
-          restore-keys: |
-            radar-state-${{ github.ref_name }}-
-            radar-state-
+          key: radar-state-${{ github.ref_name }}
 
       - name: Install dependencies
         run: |
@@ -44,13 +32,13 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RADAR_EXCHANGES: bybit,okx,binanceusdm
+          RADAR_EXCHANGES: okx
           TIMEFRAME: 15m
           MAX_SYMBOLS: 40
           MIN_VOLUME_USD: 30000000
           MIN_SCORE: 85
           MIN_COVERAGE: 0.70
-          MIN_EXCHANGES_CONFIRM: 2
+          MIN_EXCHANGES_CONFIRM: 1
           COOLDOWN_SEC: 1800
           MAX_ALERTS_PER_CYCLE: 5
         run: python -u radar_multi_x.py
@@ -60,4 +48,5 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: radar_state.sqlite3
-          key: radar-state-${{ github.ref_name }}-${{ github.run_number }}
+          key: radar-state-${{ github.ref_name }}
+
