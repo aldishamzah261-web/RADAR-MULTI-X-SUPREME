@@ -1,7 +1,8 @@
 
 #!/usr/bin/env python3
 # RADAR MULTI X SUPREME
-# Multi-exchange crypto monitoring - NO TRADE EXECUTION
+# Monitoring and Telegram alerts only.
+# NO TRADE EXECUTION.
 
 import os
 import time
@@ -10,7 +11,6 @@ import asyncio
 import logging
 import sqlite3
 import statistics
-import html
 
 import aiohttp
 import ccxt.async_support as ccxt
@@ -30,15 +30,22 @@ EXCHANGE_IDS = [
 ]
 
 TIMEFRAME = os.getenv("TIMEFRAME", "15m")
+
 MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "40"))
-MIN_VOLUME_USD = float(os.getenv("MIN_VOLUME_USD", "30000000"))
+MIN_VOLUME_USD = float(
+    os.getenv("MIN_VOLUME_USD", "30000000")
+)
 
 MIN_SCORE = float(os.getenv("MIN_SCORE", "85"))
 MIN_COVERAGE = float(os.getenv("MIN_COVERAGE", "0.70"))
-MIN_EXCHANGES = int(os.getenv("MIN_EXCHANGES_CONFIRM", "2"))
+MIN_EXCHANGES = int(
+    os.getenv("MIN_EXCHANGES_CONFIRM", "2")
+)
 
 COOLDOWN_SEC = int(os.getenv("COOLDOWN_SEC", "1800"))
-MAX_ALERTS = int(os.getenv("MAX_ALERTS_PER_CYCLE", "5"))
+MAX_ALERTS = int(
+    os.getenv("MAX_ALERTS_PER_CYCLE", "5")
+)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -134,7 +141,6 @@ def calculate_rsi(values, period=14):
 
     return 100 - (100 / (1 + rs))
 
-# ================ MACD / VOLUME / VOLATILITY ================
 
 def calculate_macd(values):
     if len(values) < 35:
@@ -207,7 +213,6 @@ def calculate_bb_width(values, period=20):
         return None
 
     sample = values[-period:]
-
     middle = statistics.mean(sample)
 
     if middle <= 0:
@@ -231,30 +236,36 @@ def calculate_cvd(trades):
     notionals = []
 
     for trade in trades:
-        price = float(trade.get("price") or 0)
-        amount = float(trade.get("amount") or 0)
+        try:
+            price = float(trade.get("price") or 0)
+            amount = float(trade.get("amount") or 0)
+            value = price * amount
 
-        value = price * amount
+            if value > 0:
+                notionals.append(value)
 
-        if value > 0:
-            notionals.append(value)
+        except (TypeError, ValueError):
+            continue
 
     median_value = (
         statistics.median(notionals)
         if notionals else 0
     )
 
-    large_threshold = max(
-        50000.0,
-        median_value * 10
-    )
+    large_threshold = max(50000.0, median_value * 10)
 
     for trade in trades:
-        price = float(trade.get("price") or 0)
-        amount = float(trade.get("amount") or 0)
+        try:
+            price = float(trade.get("price") or 0)
+            amount = float(trade.get("amount") or 0)
+            value = price * amount
+        except (TypeError, ValueError):
+            continue
 
-        value = price * amount
         side = (trade.get("side") or "").lower()
+
+        if value <= 0:
+            continue
 
         if side == "buy":
             buy_volume += value
@@ -268,11 +279,10 @@ def calculate_cvd(trades):
             if value >= large_threshold:
                 large_sell += value
 
-    cvd = buy_volume - sell_volume
-
-    large_delta = large_buy - large_sell
-
-    return cvd, large_delta
+    return (
+        buy_volume - sell_volume,
+        large_buy - large_sell
+    )
 
 
 # ================ EXCHANGE CONFIGURATION ================
@@ -284,19 +294,28 @@ EXCHANGE_OPTIONS = {
             "defaultType": "swap"
         }
     },
-
     "okx": {
         "enableRateLimit": True,
         "options": {
             "defaultType": "swap"
         }
     },
-
     "binanceusdm": {
         "enableRateLimit": True
     }
 }
 
+
+def valid_market(market):
+    return (
+        market.get("active", True)
+        and market.get("swap")
+        and market.get("linear")
+        and market.get("quote") in ("USDT", "USDC")
+        and market.get("settle") in ("USDT", "USDC")
+    )
+
+# ================ MARKET UNIVERSE ================
 
 async def connect_exchanges():
     exchanges = {}
@@ -313,11 +332,9 @@ async def connect_exchanges():
             )
 
             exchange.timeout = 20000
-
             await exchange.load_markets()
 
             exchanges[name] = exchange
-
             log.info("Connected: %s", name)
 
         except Exception as exc:
@@ -330,35 +347,19 @@ async def connect_exchanges():
     return exchanges
 
 
-def valid_market(market):
-    return (
-        market.get("active", True)
-        and market.get("swap")
-        and market.get("linear")
-        and market.get("quote") in ("USDT", "USDC")
-        and market.get("settle") in ("USDT", "USDC")
-    )
-
-# ================ MARKET UNIVERSE ================
-
 def get_quote_volume(ticker):
-    value = ticker.get("quoteVolume")
-
-    if value is not None:
-        try:
-            value = float(value)
-            if value > 0:
-                return value
-        except (TypeError, ValueError):
-            pass
-
-    base_volume = ticker.get("baseVolume")
-    last_price = ticker.get("last")
-
     try:
-        if base_volume is not None and last_price is not None:
-            value = float(base_volume) * float(last_price)
-            return value if value > 0 else 0.0
+        value = ticker.get("quoteVolume")
+
+        if value is not None and float(value) > 0:
+            return float(value)
+
+        base_volume = ticker.get("baseVolume")
+        last_price = ticker.get("last")
+
+        if base_volume and last_price:
+            return float(base_volume) * float(last_price)
+
     except (TypeError, ValueError):
         pass
 
@@ -378,27 +379,24 @@ async def get_universe(exchanges):
 
                 base = market.get("base")
 
-                if not base:
-                    continue
-
                 ticker = tickers.get(symbol)
 
-                if not ticker:
+                if not base or not ticker:
                     continue
 
-                quote_volume = get_quote_volume(ticker)
+                volume = get_quote_volume(ticker)
 
-                if quote_volume < MIN_VOLUME_USD:
+                if volume < MIN_VOLUME_USD:
                     continue
 
-                key = base.upper()
+                base = base.upper()
 
-                if key not in volumes:
-                    volumes[key] = {}
+                if base not in volumes:
+                    volumes[base] = {}
 
-                volumes[key][name] = max(
-                    volumes[key].get(name, 0),
-                    quote_volume
+                volumes[base][name] = max(
+                    volumes[base].get(name, 0),
+                    volume
                 )
 
         except Exception as exc:
@@ -408,25 +406,18 @@ async def get_universe(exchanges):
                 exc
             )
 
-    ranked = []
-
-    for base, venue_volumes in volumes.items():
-        total_volume = sum(venue_volumes.values())
-
-        ranked.append((base, total_volume))
-
-    ranked.sort(key=lambda item: item[1], reverse=True)
-
-    selected = [
-        base for base, _ in ranked[:MAX_SYMBOLS]
-    ]
-
-    log.info(
-        "Universe: %d symbols selected",
-        len(selected)
+    ranked = sorted(
+        (
+            (base, sum(venue.values()))
+            for base, venue in volumes.items()
+        ),
+        key=lambda item: item[1],
+        reverse=True
     )
 
-    return selected
+    return [
+        base for base, _ in ranked[:MAX_SYMBOLS]
+    ]
 
 
 def find_symbol(exchange, base):
@@ -436,15 +427,12 @@ def find_symbol(exchange, base):
         if not valid_market(market):
             continue
 
-        if market.get("base", "").upper() != base.upper():
-            continue
-
-        candidates.append(symbol)
+        if market.get("base", "").upper() == base.upper():
+            candidates.append(symbol)
 
     if not candidates:
         return None
 
-    # Prefer USDT settled perpetual markets.
     candidates.sort(
         key=lambda symbol: (
             exchange.markets[symbol].get("quote") == "USDT",
@@ -456,7 +444,7 @@ def find_symbol(exchange, base):
     return candidates[0]
 
 
-# ================ ORDER BOOK METRICS ================
+# ================ ORDER BOOK ================
 
 def calculate_orderbook_metrics(orderbook):
     bids = orderbook.get("bids") or []
@@ -466,50 +454,50 @@ def calculate_orderbook_metrics(orderbook):
         return None, None
 
     try:
-        bid_price = float(bids[0][0])
-        ask_price = float(asks[0][0])
+        bid = float(bids[0][0])
+        ask = float(asks[0][0])
 
-        if bid_price <= 0 or ask_price <= 0:
+        if bid <= 0 or ask <= 0:
             return None, None
 
-        midpoint = (bid_price + ask_price) / 2
+        midpoint = (bid + ask) / 2
 
-        spread_pct = (
-            (ask_price - bid_price) / midpoint
+        spread = (
+            (ask - bid) / midpoint
         ) * 100
 
         bid_value = sum(
-            float(price) * float(amount)
-            for price, amount in bids[:20]
+            float(p) * float(a)
+            for p, a in bids[:20]
         )
 
         ask_value = sum(
-            float(price) * float(amount)
-            for price, amount in asks[:20]
+            float(p) * float(a)
+            for p, a in asks[:20]
         )
 
         total = bid_value + ask_value
 
         if total <= 0:
-            return None, spread_pct
+            return None, spread
 
         imbalance = (
             (bid_value - ask_value) / total
         )
 
-        return imbalance, spread_pct
+        return imbalance, spread
 
     except (TypeError, ValueError, IndexError):
         return None, None
 
 
-# ================ TIMEFRAME HELPERS ================
+# ================ TIMEFRAME ================
 
 def timeframe_to_ms(timeframe):
     units = {
-        "m": 60_000,
-        "h": 3_600_000,
-        "d": 86_400_000
+        "m": 60000,
+        "h": 3600000,
+        "d": 86400000
     }
 
     try:
@@ -535,7 +523,7 @@ async def analyze_exchange(name, exchange, base):
     result = {
         "exchange": name,
         "symbol": symbol,
-        "base": base,
+        "quote": exchange.markets[symbol].get("quote"),
         "price": None,
         "ema7": None,
         "ema25": None,
@@ -554,14 +542,13 @@ async def analyze_exchange(name, exchange, base):
 
     try:
         ticker = await exchange.fetch_ticker(symbol)
-
         last = ticker.get("last")
 
         if last is not None and float(last) > 0:
             result["price"] = float(last)
 
     except Exception as exc:
-        log.debug("%s ticker %s: %s", name, base, exc)
+        log.debug("Ticker %s %s: %s", name, base, exc)
 
     try:
         candles = await exchange.fetch_ohlcv(
@@ -573,7 +560,6 @@ async def analyze_exchange(name, exchange, base):
         now_ms = exchange.milliseconds()
         duration_ms = timeframe_to_ms(TIMEFRAME)
 
-        # Exclude the currently forming candle.
         candles = [
             candle for candle in candles
             if int(candle[0]) + duration_ms <= now_ms
@@ -581,19 +567,16 @@ async def analyze_exchange(name, exchange, base):
 
         if len(candles) >= 100:
             closes = [
-                float(candle[4])
-                for candle in candles
+                float(c[4]) for c in candles
             ]
 
             volumes = [
-                float(candle[5])
-                for candle in candles
+                float(c[5]) for c in candles
             ]
 
             result["ema7"] = ema(closes, 7)
             result["ema25"] = ema(closes, 25)
             result["ema99"] = ema(closes, 99)
-
             result["rsi"] = calculate_rsi(closes)
             result["macd"] = calculate_macd(closes)
 
@@ -610,7 +593,7 @@ async def analyze_exchange(name, exchange, base):
             )
 
     except Exception as exc:
-        log.debug("%s OHLCV %s: %s", name, base, exc)
+        log.debug("OHLCV %s %s: %s", name, base, exc)
 
     try:
         trades = await exchange.fetch_trades(
@@ -625,7 +608,7 @@ async def analyze_exchange(name, exchange, base):
             result["large_delta"] = large_delta
 
     except Exception as exc:
-        log.debug("%s trades %s: %s", name, base, exc)
+        log.debug("Trades %s %s: %s", name, base, exc)
 
     try:
         orderbook = await exchange.fetch_order_book(
@@ -641,27 +624,19 @@ async def analyze_exchange(name, exchange, base):
         result["spread_pct"] = spread
 
     except Exception as exc:
-        log.debug("%s orderbook %s: %s", name, base, exc)
+        log.debug("Order book %s %s: %s", name, base, exc)
 
-    # Count only indicators that actually returned valid values.
-    feature_fields = (
-        "ema7",
-        "ema25",
-        "ema99",
-        "rsi",
-        "macd",
-        "volume_ratio",
-        "atr_pct",
-        "bb_width",
-        "cvd",
-        "large_delta",
-        "book_imbalance",
+    fields = (
+        "ema7", "ema25", "ema99",
+        "rsi", "macd", "volume_ratio",
+        "atr_pct", "bb_width", "cvd",
+        "large_delta", "book_imbalance",
         "spread_pct"
     )
 
     result["features"] = sum(
         result[field] is not None
-        for field in feature_fields
+        for field in fields
     )
 
     return result
@@ -672,6 +647,8 @@ def score_direction(rows, direction):
     if direction not in ("LONG", "SHORT"):
         return None
 
+    is_long = direction == "LONG"
+
     valid_rows = [
         row for row in rows
         if row.get("price") is not None
@@ -681,39 +658,45 @@ def score_direction(rows, direction):
     if not valid_rows:
         return None
 
-    scores = []
-    supports = 0
-    feature_checks = 0
-    feature_available = 0
+    weights = {
+        "trend": 20,
+        "rsi": 10,
+        "macd": 10,
+        "volume": 15,
+        "cvd": 15,
+        "large_delta": 10,
+        "book": 15,
+        "spread": 5
+    }
+
+    venue_scores = []
+    confirmations = 0
+    total_available = 0
+    total_expected = 0
 
     for row in valid_rows:
         score = 0.0
-        checks = 0
-        available = 0
+        available_weight = 0.0
 
-        def add_feature(value, weight, condition):
-            nonlocal score, checks, available
+        total_expected += len(weights)
 
-            checks += 1
+        def evaluate(key, value, condition):
+            nonlocal score, available_weight
 
             if value is None:
                 return
 
-            available += 1
+            available_weight += weights[key]
 
             if condition(value):
-                score += weight
+                score += weights[key]
 
-        is_long = direction == "LONG"
-
-        # Trend structure
         ema7 = row.get("ema7")
         ema25 = row.get("ema25")
         ema99 = row.get("ema99")
 
         if all(v is not None for v in (ema7, ema25, ema99)):
-            checks += 1
-            available += 1
+            available_weight += weights["trend"]
 
             trend_ok = (
                 ema7 > ema25 > ema99
@@ -722,90 +705,61 @@ def score_direction(rows, direction):
             )
 
             if trend_ok:
-                score += 20
+                score += weights["trend"]
 
-        # RSI momentum
-        rsi = row.get("rsi")
-
-        add_feature(
-            rsi,
-            10,
+        evaluate(
+            "rsi",
+            row.get("rsi"),
             lambda v: 50 <= v <= 68
-            if is_long
-            else 32 <= v <= 50
+            if is_long else 32 <= v <= 50
         )
 
-        # MACD direction
-        macd = row.get("macd")
-
-        add_feature(
-            macd,
-            10,
+        evaluate(
+            "macd",
+            row.get("macd"),
             lambda v: v > 0 if is_long else v < 0
         )
 
-        # Volume expansion
-        volume_ratio = row.get("volume_ratio")
-
-        add_feature(
-            volume_ratio,
-            15,
+        evaluate(
+            "volume",
+            row.get("volume_ratio"),
             lambda v: v >= 1.5
         )
 
-        # CVD: executed aggressive trade-flow proxy.
-        cvd = row.get("cvd")
-
-        add_feature(
-            cvd,
-            15,
+        evaluate(
+            "cvd",
+            row.get("cvd"),
             lambda v: v > 0 if is_long else v < 0
         )
 
-        # Large executed trades proxy, not wallet identity.
-        large_delta = row.get("large_delta")
-
-        add_feature(
-            large_delta,
-            10,
+        evaluate(
+            "large_delta",
+            row.get("large_delta"),
             lambda v: v > 0 if is_long else v < 0
         )
 
-        # Order book imbalance
         imbalance = row.get("book_imbalance")
 
-        add_feature(
+        evaluate(
+            "book",
             imbalance,
-            15,
             lambda v: v >= 0.15
-            if is_long
-            else v <= -0.15
+            if is_long else v <= -0.15
         )
 
-        # Spread quality
-        spread = row.get("spread_pct")
-
-        add_feature(
-            spread,
-            5,
+        evaluate(
+            "spread",
+            row.get("spread_pct"),
             lambda v: 0 <= v <= 0.25
         )
 
-        if checks:
-            normalized = (
-                score / sum((
-                    20, 10, 10, 15,
-                    15, 10, 15, 5
-                ))
-            ) * 100
+        if available_weight > 0:
+            venue_scores.append(
+                score / available_weight * 100
+            )
 
-            scores.append(normalized)
+        cvd = row.get("cvd")
 
-        feature_checks += checks
-        feature_available += available
-
-        # Venue directional confirmation:
-        # at least CVD or order-book support.
         cvd_support = (
             cvd is not None
             and (cvd > 0 if is_long else cvd < 0)
@@ -815,35 +769,44 @@ def score_direction(rows, direction):
             imbalance is not None
             and (
                 imbalance >= 0.15
-                if is_long
-                else imbalance <= -0.15
+                if is_long else imbalance <= -0.15
             )
         )
 
         if cvd_support or book_support:
-            supports += 1
+            confirmations += 1
 
-    if not scores:
+        available_count = sum(
+            row.get(field) is not None
+            for field in (
+                "ema7", "ema25", "ema99",
+                "rsi", "macd", "volume_ratio",
+                "cvd", "large_delta",
+                "book_imbalance", "spread_pct"
+            )
+        )
+
+        total_available += available_count
+
+    if not venue_scores:
         return None
 
-    average_score = statistics.mean(scores)
-
     coverage = (
-        feature_available / feature_checks
-        if feature_checks else 0
+        total_available / total_expected
+        if total_expected else 0
     )
 
     return {
         "direction": direction,
-        "score": round(average_score, 1),
+        "score": round(statistics.mean(venue_scores), 1),
         "coverage": round(coverage, 2),
         "venues": len(valid_rows),
-        "confirmations": supports,
+        "confirmations": confirmations,
         "rows": valid_rows
     }
 
 
-# ================ CROSS-EXCHANGE VALIDATION ================
+# ================ CROSS EXCHANGE VALIDATION ================
 
 def price_dispersion_pct(rows):
     prices = [
@@ -857,9 +820,6 @@ def price_dispersion_pct(rows):
 
     midpoint = statistics.mean(prices)
 
-    if midpoint <= 0:
-        return None
-
     return (
         (max(prices) - min(prices)) / midpoint
     ) * 100
@@ -867,7 +827,7 @@ def price_dispersion_pct(rows):
 
 def validate_signal(signal):
     if not signal:
-        return False, "لا توجد بيانات كافية"
+        return False, "بيانات غير كافية"
 
     if signal["score"] < MIN_SCORE:
         return False, "الدرجة أقل من الحد المطلوب"
@@ -879,20 +839,17 @@ def validate_signal(signal):
         return False, "عدد المنصات غير كافٍ"
 
     if signal["confirmations"] < MIN_EXCHANGES:
-        return False, "تأكيد التدفق أو دفتر الأوامر غير كافٍ"
+        return False, "التأكيد بين المنصات غير كافٍ"
 
     dispersion = price_dispersion_pct(signal["rows"])
 
-    if dispersion is None:
-        return False, "لا يمكن مقارنة الأسعار بين منصتين"
+    if dispersion is None or dispersion > 1.0:
+        return False, "تباعد الأسعار غير مقبول"
 
-    if dispersion > 1.0:
-        return False, "تباعد الأسعار تجاوز 1%"
-
-    return True, "مستوفية للشروط"
+    return True, "مقبول"
 
 
-# ================ ARABIC ALERT MESSAGE ================
+# ================ ARABIC TELEGRAM MESSAGE ================
 
 def build_message(base, signal):
     direction = signal["direction"]
@@ -912,14 +869,18 @@ def build_message(base, signal):
     ]
 
     average_price = statistics.mean(prices)
-
     dispersion = price_dispersion_pct(rows)
 
     venues = ", ".join(
         row["exchange"] for row in rows
     )
 
-    supporting = []
+    quotes = "/".join(sorted(set(
+        row.get("quote", "USD")
+        for row in rows
+    )))
+
+    reasons = []
 
     for row in rows:
         cvd = row.get("cvd")
@@ -929,8 +890,8 @@ def build_message(base, signal):
             cvd is not None
             and (cvd > 0 if direction == "LONG" else cvd < 0)
         ):
-            supporting.append(
-                f'{row["exchange"]}: تدفق صفقات مؤيد'
+            reasons.append(
+                f"{row['exchange']}: تدفق صفقات مؤيد"
             )
 
         elif (
@@ -941,29 +902,29 @@ def build_message(base, signal):
                 else book <= -0.15
             )
         ):
-            supporting.append(
-                f'{row["exchange"]}: دفتر أوامر مؤيد'
+            reasons.append(
+                f"{row['exchange']}: دفتر أوامر مؤيد"
             )
-
-    support_text = "\n".join(supporting[:5]) or "لا يوجد"
 
     return (
         f"🚨 RADAR MULTI X SUPREME\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🪙 العملة: {base}/USDT\n"
+        f"🪙 العملة: {base}/{quotes}\n"
         f"📊 الاتجاه: {direction_ar}\n"
         f"⭐ الدرجة: {signal['score']}/100\n"
-        f"📈 تغطية المؤشرات: {signal['coverage'] * 100:.0f}%\n"
-        f"💰 متوسط السعر المرصود: {average_price:.8g}\n"
+        f"📈 التغطية: {signal['coverage'] * 100:.0f}%\n"
+        f"💰 متوسط السعر: {average_price:.8g}\n"
         f"🔀 تباعد الأسعار: {dispersion:.3f}%\n"
         f"🏦 المنصات: {venues}\n"
         f"✅ التأكيدات: {signal['confirmations']}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"أسباب التأييد:\n{support_text}\n"
+        f"أسباب التأييد:\n"
+        f"{chr(10).join(reasons[:5]) or 'لا يوجد'}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ الدرجة ليست احتمال ربح أو ضمان صعود.\n"
-        f"⚠️ large trades مؤشر لحجم التنفيذ وليست إثبات هوية الحيتان.\n"
-        f"⚠️ مراقبة فقط؛ لا ينفذ صفقات."
+        f"⚠️ الدرجة ليست احتمال ربح.\n"
+        f"⚠️ الصفقات الكبيرة ليست إثبات هوية الحيتان.\n"
+        f"⚠️ لا يوجد قياس تاريخي لـ OI وFunding حالياً.\n"
+        f"⚠️ مراقبة فقط، دون تنفيذ صفقات."
     )
 
 
@@ -971,12 +932,12 @@ def build_message(base, signal):
 
 async def send_telegram(session, message):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log.warning("Telegram secrets missing; preview only")
+        log.warning("Telegram secrets missing")
         print(message)
         return False
 
     url = (
-        f"https://api.telegram.org/"
+        "https://api.telegram.org/"
         f"bot{TELEGRAM_TOKEN}/sendMessage"
     )
 
@@ -1000,44 +961,44 @@ async def send_telegram(session, message):
             if response.status == 200 and data.get("ok"):
                 return True
 
-            log.error("Telegram rejected message: %s", data)
+            log.error("Telegram error: %s", data)
             return False
 
     except Exception as exc:
-        log.error("Telegram send error: %s", exc)
+        log.error("Telegram send failed: %s", exc)
         return False
 
 
-# ================ MAIN SCAN ================
+# ================ MAIN SCANNER ================
 
 async def main():
     init_db()
 
     exchanges = {}
 
-    timeout = aiohttp.ClientTimeout(total=25)
-
-    async with aiohttp.ClientSession(
-        timeout=timeout
-    ) as session:
-
+    async with aiohttp.ClientSession() as session:
         try:
             exchanges = await connect_exchanges()
 
             if not exchanges:
-                log.error("No exchange is available")
+                log.error("No exchanges available")
                 return
 
             universe = await get_universe(exchanges)
 
+            log.info(
+                "Starting scan: %d symbols",
+                len(universe)
+            )
+
             alerts_sent = 0
 
-            for index, base in enumerate(universe, start=1):
+            for index, base in enumerate(universe, 1):
                 if alerts_sent >= MAX_ALERTS:
                     break
 
                 log.info(
-                    "Scanning %s/%s: %s",
+                    "Scanning %d/%d: %s",
                     index,
                     len(universe),
                     base
@@ -1054,8 +1015,8 @@ async def main():
                 )
 
                 rows = [
-                    result for result in results
-                    if isinstance(result, dict)
+                    item for item in results
+                    if isinstance(item, dict)
                 ]
 
                 if len(rows) < MIN_EXCHANGES:
@@ -1097,11 +1058,11 @@ async def main():
                             direction
                         )
 
-                        if alerts_sent >= MAX_ALERTS:
-                            break
+                    if alerts_sent >= MAX_ALERTS:
+                        break
 
             log.info(
-                "Scan finished. Alerts sent: %d",
+                "Scan finished. Alerts: %d",
                 alerts_sent
             )
 
@@ -1120,7 +1081,7 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        log.info("Stopped by user")
+        log.info("Scanner stopped")
     except Exception:
         log.exception("Fatal scanner error")
         raise
